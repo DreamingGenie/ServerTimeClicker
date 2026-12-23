@@ -33,6 +33,14 @@
             <artifactId>jnativehook</artifactId>
             <version>2.2.2</version>
         </dependency>
+
+        <!-- 클릭 시각 계산(ArrivalWindow)의 회귀 테스트 -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.11.4</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -50,6 +58,13 @@
                 </configuration>
             </plugin>
 
+            <!-- JUnit 5를 인식하는 버전으로 고정한다 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.4</version>
+            </plugin>
+
             <!-- 모든 의존성을 target/lib 폴더에 복사 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -62,6 +77,8 @@
                         <goals><goal>copy-dependencies</goal></goals>
                         <configuration>
                             <outputDirectory>${project.build.directory}/lib</outputDirectory>
+                            <!-- 설치파일에 테스트용 JUnit이 섞이지 않게 한다 -->
+                            <includeScope>runtime</includeScope>
                         </configuration>
                     </execution>
                 </executions>

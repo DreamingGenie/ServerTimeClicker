@@ -41,7 +41,7 @@ public class Main extends Application {
             """;
     /**
      * 주기 동기화 간격. 더 짧게 잡아도 정확도는 거의 오르지 않는다. 측정 잡음이 수십 ms인데
-     * 이 간격 동안의 시계 드리프트는 1~2 ms에 그치기 때문이다. 실제 클릭은 목표 5초 전
+     * 이 간격 동안의 시계 드리프트는 1~2 ms에 그치기 때문이다. 실제 클릭은 목표 7초 전
      * 정밀 동기화 값을 쓰므로, 이 값은 시계 표시와 정밀 동기화 실패 시의 대비책이다.
      */
     private static final long BACKGROUND_SYNC_INTERVAL_MILLIS = 30_000;
@@ -140,7 +140,7 @@ public class Main extends Application {
 
         syncStatusLabel = new Label("1. 기준 사이트의 서버 시간 동기화 중");
         // 호스트 이름이 길면 한 줄을 넘길 수 있다. 상한을 함께 주지 않으면 VBox가 라벨을
-        // 선호 폭까지 키워 버려 줄바꿈 대신 뒷부분(안전 지연 등)이 잘린다.
+        // 선호 폭까지 키워 버려 줄바꿈 대신 뒷부분이 잘린다.
         syncStatusLabel.setWrapText(true);
         syncStatusLabel.setMaxWidth(CONTENT_WIDTH);
         syncStatusLabel.setStyle(statusStyle("#c4cad4"));
@@ -547,7 +547,7 @@ public class Main extends Application {
         clickResultLabel.setText("");
 
         LocalDateTime targetTime = LocalDateTime.ofInstant(Instant.ofEpochMilli(targetMillis), KST);
-        targetLabel.setText("목표 시각: %02d:%02d:%02d.000 | 실제 클릭 +%d ms | 좌표 %d개".formatted(
+        targetLabel.setText("목표 시각: %02d:%02d:%02d.000 | 예상 클릭 +%d ms | 좌표 %d개".formatted(
                 targetTime.getHour(), targetTime.getMinute(), targetTime.getSecond(),
                 scheduler.getSafeDelayMillis(), coords.size()));
 
@@ -760,8 +760,7 @@ public class Main extends Application {
             syncStatusLabel.setText(timeSync.getLastStatus());
             return;
         }
-        syncStatusLabel.setText("%s | 안전 지연 %d ms".formatted(
-                timeSync.getLastStatus(), scheduler.getSafeDelayMillis()));
+        syncStatusLabel.setText(timeSync.getLastStatus());
         syncStatusLabel.setStyle(statusStyle(timeSync.isSyncedForTarget() ? "#7ee787" : "#ffd166"));
         drawOffsetChart();
     }
@@ -788,9 +787,11 @@ public class Main extends Application {
 
         long ageMillis = System.currentTimeMillis() - lastSync;
         boolean overdue = ageMillis > SYNC_OVERDUE_MILLIS && !timeSync.isBackgroundSyncPaused();
-        syncAgeLabel.setText("갱신 %d초 전 · 누적 %d회%s".formatted(
+        syncAgeLabel.setText("갱신 %d초 전 · 누적 %d회%s%s".formatted(
                 Math.max(0, ageMillis / 1000),
                 timeSync.getSyncCount(),
+                scheduler == null ? "" : " · 오차 폭 %d ms · 안전 지연 %d ms".formatted(
+                        timeSync.getUncertaintyMillis(), scheduler.getSafeDelayMillis()),
                 overdue ? "  —  갱신이 끊겼습니다" : ""));
         syncAgeLabel.setStyle(statusStyle(overdue ? "#ff6b6b" : "#6f7a8c"));
     }
@@ -800,7 +801,8 @@ public class Main extends Application {
         switch (stage) {
             case WAITING -> setStageText("목표 시각까지 대기 중", "#9ca8ba");
             case SYNCING -> setStageText("목표 직전 정밀 동기화 중...", "#ffd166");
-            case ARMED -> setStageText("정밀 동기화 완료. 클릭 시각 대기 중", "#7ee787");
+            case ARMED -> setStageText("정밀 동기화 완료(오차 폭 %d ms). 목표 +%d ms에 클릭합니다".formatted(
+                    timeSync.getUncertaintyMillis(), scheduler.getSafeDelayMillis()), "#7ee787");
             case ARMED_WITHOUT_SYNC -> setStageText(
                     "정밀 동기화 실패 — 직전에 맞춰 둔 기준으로 진행합니다", "#ff6b6b");
             case CLICKED -> setStageText("클릭 %d/%d".formatted(clickIndex, clickCount), "#7ee787");

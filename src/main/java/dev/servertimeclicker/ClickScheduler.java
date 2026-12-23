@@ -18,19 +18,20 @@ public class ClickScheduler {
     public static final long MIN_INTERVAL_MILLIS = 20;
     public static final long MAX_INTERVAL_MILLIS = 10000;
 
-    /** 목표까지 최소한 이만큼은 남아 있어야 한다. 목표 5초 전 정밀 동기화를 위한 여유. */
+    /** 목표까지 최소한 이만큼은 남아 있어야 한다. 목표 7초 전 정밀 동기화를 위한 여유. */
     public static final long MIN_LEAD_MILLIS = 10_000;
 
     private static final ZoneId KST = ZoneId.of("Asia/Seoul");
-    private static final long MIN_SAFE_DELAY_MILLIS = 45;
-    private static final long RTT_MARGIN_MILLIS = 35;
-    private static final long MAX_SAFE_DELAY_MILLIS = 160;
+    /** 도착 구간의 가장 늦은 쪽에 더하는 여유. 시각을 밀리초로 내림해 재는 오차를 덮는다. */
+    private static final long ROUNDING_MARGIN_MILLIS = 3;
     private static final long FINAL_MOUSE_MOVE_LEAD_MILLIS = 20;
     // press~release 사이 유지 시간. 대상 앱이 클릭을 확실히 인식하도록 최소한의 지연을 준다
     // (즉시 press+release하면 초고속 이벤트를 앱이 놓쳐 클릭이 씹히는 경우가 있다).
     private static final long CLICK_HOLD_MILLIS = 10;
-    /** 목표 5초 전에 시작하는 정밀 동기화를 기다려 줄 상한. 넘기면 직전 offset으로 간다. */
-    private static final long PRECISE_SYNC_DEADLINE_MILLIS = 4000;
+    /** 정밀 동기화를 시작하는 시점(목표까지 남은 시간). */
+    private static final long PRECISE_SYNC_LEAD_MILLIS = 7000;
+    /** 정밀 동기화를 기다려 줄 상한. 넘기면 직전 offset으로 간다. */
+    private static final long PRECISE_SYNC_DEADLINE_MILLIS = ServerTimeSync.PRECISE_BUDGET_MILLIS + 1000;
 
     private final ServerTimeSync timeSync;
 
@@ -59,7 +60,7 @@ public class ClickScheduler {
                 points.size(), interval);
 
         progress.onStage(Stage.WAITING, 0);
-        waitUntilRough(targetMillis - 5000);
+        waitUntilRough(targetMillis - PRECISE_SYNC_LEAD_MILLIS);
         // 정밀 동기화부터 클릭까지, 주기 동기화가 offset을 덜 정밀한 값으로 덮어쓰지 못하게 막는다.
         timeSync.setBackgroundSyncPaused(true);
         try {
@@ -75,7 +76,7 @@ public class ClickScheduler {
 
             Point first = points.get(0);
             robot.mouseMove(first.x(), first.y());
-            waitUntilPrecise(firstClickMillis - FINAL_MOUSE_MOVE_LEAD_MILLIS);
+            timeSync.waitUntilServerTime(firstClickMillis - FINAL_MOUSE_MOVE_LEAD_MILLIS);
             robot.mouseMove(first.x(), first.y());
 
             long firstDelta = 0;
@@ -85,11 +86,13 @@ public class ClickScheduler {
 
                 if (i > 0) {
                     // 다음 좌표로 미리 이동해 두고 클릭 시각을 기다린다.
-                    waitUntilPrecise(clickMillis - FINAL_MOUSE_MOVE_LEAD_MILLIS);
+                    timeSync.waitUntilServerTime(clickMillis - FINAL_MOUSE_MOVE_LEAD_MILLIS);
                     robot.mouseMove(point.x(), point.y());
                 }
 
-                waitUntilPrecise(clickMillis);
+                timeSync.waitUntilServerTime(clickMillis);
+                // 누르는 순간을 잰다. 떼고 나서 재면 누르고 있던 시간이 오차에 섞인다.
+                long delta = timeSync.getServerTimeMillis() - targetMillis;
                 robot.mousePress(InputEvent.BUTTON1_DOWN_MASK);
                 try {
                     if (CLICK_HOLD_MILLIS > 0) {
@@ -103,7 +106,6 @@ public class ClickScheduler {
 
                 progress.onStage(Stage.CLICKED, i + 1);
 
-                long delta = timeSync.getServerTimeMillis() - targetMillis;
                 System.out.printf("클릭 %d/%d 완료 (%d, %d). 목표 대비 %+d ms%n",
                         i + 1, points.size(), point.x(), point.y(), delta);
                 if (i == 0) {
@@ -119,8 +121,8 @@ public class ClickScheduler {
 
     /**
      * 목표 직전 정밀 동기화. 실패해도 예약을 포기하지 않는다. 직전까지 쓰던 offset은
-     * 늦어도 8초 전에 잰 값이라 그대로 클릭해도 되는데, 여기서 예외를 올리면 한 번뿐인
-     * 예약이 복구 가능한 네트워크 오류 하나로 통째로 날아간다. 하필 이 순간이 대상
+     * 대개 30여 초 안에 잰 값이고 그만큼 오차 구간도 넓혀 쓰므로 그대로 클릭해도 된다.
+     * 여기서 예외를 올리면 한 번뿐인 예약이 복구 가능한 네트워크 오류 하나로 통째로 날아간다. 하필 이 순간이 대상
      * 사이트가 가장 붐비는 때라 실패 확률도 평소보다 높다. 취소는 그대로 올린다.
      *
      * @return 정밀 동기화에 성공했으면 true
@@ -128,10 +130,11 @@ public class ClickScheduler {
     private boolean syncPreciseOrKeepOffset() throws InterruptedException {
         // 별도 스레드에 맡기고 여기서 기다린다. 소켓 읽기는 인터럽트에 반응하지 않아
         // 같은 스레드에서 부르면 취소가 연결 타임아웃만큼 늦고, 그사이 마우스가 첫 좌표로
-        // 움직이기까지 한다. 또 목표까지 5초뿐이라 동기화가 길어지면 클릭이 늦으므로,
+        // 움직이기까지 한다. 또 목표까지 7초뿐이라 동기화가 길어지면 클릭이 늦으므로,
         // 기다림에 상한을 두고 넘기면 직전 offset으로 간다.
+        long deadlineMillis = System.currentTimeMillis() + ServerTimeSync.PRECISE_BUDGET_MILLIS;
         FutureTask<Void> task = new FutureTask<>(() -> {
-            timeSync.syncPrecise();
+            timeSync.syncPrecise(deadlineMillis);
             return null;
         });
         Thread worker = new Thread(task, "precise-sync");
@@ -154,15 +157,14 @@ public class ClickScheduler {
         }
     }
 
+    /**
+     * 목표 시각(표시 중인 서버 시계 기준)에서 첫 클릭까지의 지연. 측정 오차 구간의 어디가
+     * 참이든 요청이 목표 전에 도착하지 않는 가장 이른 시각이다. 네트워크 지연을 믿고 목표
+     * 전에 누르지는 않는다. 목표가 되어야 버튼이 눌리는 페이지에서는 그 클릭이 통째로
+     * 버려지기 때문이다.
+     */
     public long getSafeDelayMillis() {
-        long rtt = timeSync.getLastRoundTripMillis();
-        if (rtt < 0) {
-            return MIN_SAFE_DELAY_MILLIS;
-        }
-
-        long calculatedDelay = rtt + RTT_MARGIN_MILLIS;
-        long boundedDelay = Math.max(MIN_SAFE_DELAY_MILLIS, calculatedDelay);
-        return Math.min(MAX_SAFE_DELAY_MILLIS, boundedDelay);
+        return Math.max(0, timeSync.getArrivalRiskMillis() + ROUNDING_MARGIN_MILLIS);
     }
 
     public long calcNextTargetMillis() {
@@ -196,15 +198,15 @@ public class ClickScheduler {
         long targetMillis = target.toInstant().toEpochMilli();
         if (targetMillis - nowMillis < MIN_LEAD_MILLIS) {
             throw new IllegalArgumentException(
-                    "목표 시각까지 %d초도 남지 않았습니다. 목표 5초 전 정밀 동기화가 필요하니 더 뒤로 잡으세요."
-                            .formatted(MIN_LEAD_MILLIS / 1000));
+                    "목표 시각까지 %d초도 남지 않았습니다. 목표 %d초 전 정밀 동기화가 필요하니 더 뒤로 잡으세요."
+                            .formatted(MIN_LEAD_MILLIS / 1000, PRECISE_SYNC_LEAD_MILLIS / 1000));
         }
         return targetMillis;
     }
 
     private void waitUntilRough(long targetMillis) throws InterruptedException {
         while (true) {
-            throwIfCancelled();
+            ServerTimeSync.throwIfInterrupted();
             long remaining = targetMillis - timeSync.getServerTimeMillis();
             if (remaining <= 0) {
                 return;
@@ -213,40 +215,12 @@ public class ClickScheduler {
         }
     }
 
-    private void waitUntilPrecise(long targetMillis) throws InterruptedException {
-        while (true) {
-            throwIfCancelled();
-            long remaining = targetMillis - timeSync.getServerTimeMillis();
-            if (remaining <= 0) {
-                return;
-            }
-
-            if (remaining > 25) {
-                Thread.sleep(Math.min(remaining - 20, 5));
-            } else if (remaining > 3) {
-                Thread.yield();
-            } else {
-                Thread.onSpinWait();
-            }
-        }
-    }
-
-    /**
-     * 취소되었으면 중단한다. 대기가 sleep으로만 이뤄지지 않고(yield·spin, 그리고 이미 시각이
-     * 지나 곧바로 반환하는 경우) 인터럽트가 그냥 지나칠 수 있어, 클릭마다 직접 확인한다.
-     */
-    private static void throwIfCancelled() throws InterruptedException {
-        if (Thread.interrupted()) {
-            throw new InterruptedException("예약이 취소되었습니다.");
-        }
-    }
-
     /**
      * 예약이 지금 어느 단계인지. 화면은 카운트다운 숫자만으로는 목표 직전에 무슨 일이
      * 벌어지는지 알 수 없어, 스케줄러가 단계를 알린다. 문구는 이 enum을 받는 쪽이 정한다.
      */
     public enum Stage {
-        /** 목표 5초 전까지 대기 */
+        /** 목표 7초 전까지 대기 */
         WAITING,
         /** 목표 직전 정밀 동기화 중 */
         SYNCING,
